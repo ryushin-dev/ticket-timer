@@ -6,14 +6,20 @@ let receptionEntries = [];
 let preferredDateIso = '';
 let preferredSeat = '';
 // 混雑時は同じ取得でも応答時間が大きくばらつくため、時間差で複数回取得して最初に使える結果を採用する。
-let hedgeDelays = [0, 200, 400, 700, 1000];
-let hedgeLead = 200; // 予約時は取得日時のこの時間前に1本目を出す
+// 公開の瞬間より前に届いた取得は未公開を返すだけなので、公開直後に届く1本の遅れを小さくするよう細かく刻む。
+// 取得日時から見て−100〜+200msは50msおき、公開が少し遅れた場合に備えて+350ms・+600msにも出す（計9本）。
+let hedgeDelays = [0, 50, 100, 150, 200, 250, 300, 450, 700];
+let hedgeLead = 100; // 予約時は取得日時のこの時間前に1本目を出す
 const warmOrigins = [['https://mrsgreenapple.com', 'anonymous'], ['https://tixplus.jp', '']];
+// 端末の時計のずれ（正しい時刻 − 端末の時刻, ms）。予約の待ち合わせ・表示・ログはこれで補正した時刻を使う。
+let clockOffset = 0;
+const timeSource = 'https://www.cloudflare.com/cdn-cgi/trace';
+function now() { return Date.now() + clockOffset; }
 function jst(ms) { return new Date(ms + 9 * 3600000).toISOString().replace('Z', '+09:00'); }
 function log(message) {
   const box = $('log');
   if (box.dataset.started !== 'yes') { box.textContent = ''; box.dataset.started = 'yes'; }
-  box.textContent += `${jst(Date.now()).slice(11, 23)}  ${message}\n`;
+  box.textContent += `${jst(now()).slice(11, 23)}  ${message}\n`;
   box.scrollTop = box.scrollHeight;
 }
 function state(title, detail, badge) { $('run-heading').textContent = title; $('detail').textContent = detail; $('badge').textContent = badge; $('mini-badge').textContent = badge; }
@@ -102,7 +108,7 @@ function readSettings() {
 function scheduleTime(value, name) {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?\+09:00$/.test(value)) throw new Error(`${name}を例の書式・日本時間で入力してください。`);
   const ms = Date.parse(value);
-  if (!Number.isFinite(ms) || ms <= Date.now()) throw new Error(`${name}が無効、または過去です。`);
+  if (!Number.isFinite(ms) || ms <= now()) throw new Error(`${name}が無効、または過去です。`);
   if (jst(ms) !== value.replace(/(T\d{2}:\d{2}:\d{2})(?=\+)/, '$1.000')) throw new Error(`${name}の日付または時刻が実在しません。`);
   return ms;
 }
@@ -137,12 +143,63 @@ function sleep(ms, signal) {
     signal.addEventListener('abort', abort, { once: true });
   });
 }
+// targetは補正後の時刻（now()と同じ基準）。
 async function waitUntil(target, signal) {
-  while (Date.now() < target) {
-    const remaining = target - Date.now();
+  while (now() < target) {
+    const remaining = target - now();
     await sleep(Math.min(remaining, remaining > 1000 ? 1000 : remaining > 50 ? 10 : 1), signal);
   }
   signal.throwIfAborted();
+}
+// Cloudflareの時刻（東京から往復10ms前後、秒単位）を1回取得し、ずれの取りうる範囲を返す。
+async function sampleClock(signal) {
+  const sent = Date.now();
+  const response = await fetch(timeSource, { mode: 'cors', credentials: 'omit', cache: 'no-store', signal });
+  const body = await response.text();
+  const received = Date.now();
+  const ts = Number(body.match(/^ts=(\d+(?:\.\d+)?)$/m)?.[1]);
+  if (!response.ok || !Number.isFinite(ts)) throw new Error('時刻を読み取れません');
+  // 正しい時刻はserver〜server+stepの間にあり、その瞬間の端末時刻はsent〜receivedの間にある。
+  const server = ts * 1000, step = Number.isInteger(ts) ? 1000 : 1;
+  return { low: server - received, high: server + step - sent, rtt: received - sent };
+}
+// 秒単位の時刻でも、秒の切り替わりの瞬間を狙って測り直すと、ずれの範囲が毎回ほぼ半分に絞れる。
+async function measureClock(signal, { samples = 12, timeout = 15000 } = {}) {
+  let low = -Infinity, high = Infinity, rtt = 20;
+  const deadline = Date.now() + timeout;
+  for (let i = 0; i < samples && Date.now() < deadline && !(high - low <= 30); i++) {
+    if (Number.isFinite(high - low)) {
+      const mid = (low + high) / 2;
+      const boundary = Math.ceil((Date.now() + mid + rtt + 30) / 1000) * 1000 - mid; // 次の秒の切り替わり（端末時刻）
+      await sleep(Math.max(0, boundary - rtt / 2 - Date.now()), signal);
+    }
+    let sample;
+    try { sample = await sampleClock(signal); } catch (error) { signal.throwIfAborted(); continue; }
+    if (sample.rtt > 500) continue; // 往復が遅すぎる回は精度が出ないので使わない
+    rtt = sample.rtt;
+    const nextLow = Math.max(low, sample.low), nextHigh = Math.min(high, sample.high);
+    // 測り方のぶれで範囲が矛盾したら、その回の結果から測り直す。
+    if (nextLow > nextHigh) { low = sample.low; high = sample.high; } else { low = nextLow; high = nextHigh; }
+  }
+  if (!Number.isFinite(high - low) || high - low > 200) throw new Error('時刻を十分な精度で測れませんでした（通信状態を確認してください）');
+  return { offset: Math.round((low + high) / 2), error: Math.ceil((high - low) / 2) };
+}
+function showClockOffset() {
+  $('clock-note').textContent = clockOffset ? `JST · 補正 ${clockOffset > 0 ? '+' : ''}${clockOffset} ms` : 'JST · 端末の時計';
+}
+async function syncClock(signal) {
+  $('clock-status').textContent = '時計のずれを測っています…';
+  try {
+    const { offset, error } = await measureClock(signal);
+    if (Math.abs(offset) > 300000) throw new Error(`端末の時計が${Math.round(offset / 1000)}秒ずれています。端末の日時設定を直してください`);
+    clockOffset = offset; showClockOffset();
+    const text = `端末の時計は${offset >= 0 ? `${offset} ms遅れ` : `${-offset} ms進み`}（誤差±${error} ms）。補正して待ちます。`;
+    $('clock-status').textContent = text; return text;
+  } catch (error) {
+    signal.throwIfAborted();
+    const text = `時計のずれを測れませんでした: ${error.message}。${clockOffset ? `前回の補正（${clockOffset} ms）` : '端末の時計'}で待ちます。`;
+    $('clock-status').textContent = text; return text;
+  }
 }
 // 待機中に接続(TLS)を開いておく。使われない接続は10秒ほどで閉じられるので直前に呼ぶ。
 // 公式サイトはcredentials: 'omit'のfetch用にanonymous、tixplusは通常の画面遷移用。
@@ -188,7 +245,8 @@ async function fetchHtml(url, signal, label = '') {
 // 未公開・混雑エラーが返ったら、時間差取得を出し終えた後にintervalごとに追加取得する（最大retries本）。
 // 混雑時は1本の応答に数秒かかるため前の取得の完了は待たないが、同時に待つのはmaxInFlight本までにする。
 // 全て失敗したら未公開(UNPUBLISHED)を優先して返す。
-function fetchFirst(url, signal, accept, { delays = hedgeDelays, retries = 0, interval = 1000, maxInFlight = 5 } = {}) {
+// 時間差取得は上限に関係なく全部出し、上限は追加の再取得だけにかける（時間差取得の本数以上にする）。
+function fetchFirst(url, signal, accept, { delays = hedgeDelays, retries = 0, interval = 1000, maxInFlight = Math.max(5, delays.length) } = {}) {
   const group = new AbortController();
   let stop;
   return new Promise((resolve, reject) => {
@@ -315,7 +373,7 @@ async function resolveReception(cfg, signal, preview = false) {
 }
 // 移動待ちが長いと遷移先への接続が閉じているので、移動の2秒前に開き直す（ぴあは初回の接続準備も兼ねる）。
 async function waitToOpen(target, href, signal) {
-  if (target - Date.now() > 2500) { await waitUntil(target - 2000, signal); warmConnections([[new URL(href).origin, '']]); }
+  if (target - now() > 2500) { await waitUntil(target - 2000, signal); warmConnections([[new URL(href).origin, '']]); }
   await waitUntil(target, signal);
 }
 async function execute(cfg, preview, signal, immediate = false) {
@@ -330,11 +388,14 @@ async function execute(cfg, preview, signal, immediate = false) {
   if (scheduled) {
     countdownTarget = fetchTarget;
     state('HTML取得まで待機中', `取得: ${cfg.fetchAt}`, 'WAITING');
+    // 測定は最大15秒かかるので、取得まで余裕があるときだけ測る。
+    if (fetchTarget - now() > 25000) log(await syncClock(signal));
+    else log(`取得まで25秒未満のため時計のずれは測りません（${clockOffset ? `補正 ${clockOffset} ms` : '端末の時計'}で待ちます）`);
     const firstFetch = fetchTarget - hedgeLead;
     await waitUntil(firstFetch - 3000, signal);
     warmConnections();
     await waitUntil(firstFetch, signal);
-    log(`取得予定との差: +${Date.now() - firstFetch} ms（取得日時の${hedgeLead} ms前から${hedgeDelays.length}本を時間差で取得）`);
+    log(`取得予定との差: +${now() - firstFetch} ms（取得日時の${hedgeLead} ms前から${hedgeDelays.length}本を時間差で取得）`);
   } else if (!preview) warmConnections();
   countdownTarget = null;
   state('受付と席を取得中', 'ツアーページから対象の受付を探しています。', 'FETCHING');
@@ -348,7 +409,7 @@ async function execute(cfg, preview, signal, immediate = false) {
     li.textContent = entry.name; link.href = entry.url; link.textContent = entry.url; link.className = 'url'; link.target = '_blank'; link.rel = 'noopener noreferrer'; li.append(link); $('candidates').append(li);
     if (preview) { state('受付リンクの確認が完了', 'チケットぴあの申込リンクを取得しました。移動は行いません。', 'CHECKED'); return; }
     $('manual-link').href = entry.url; $('manual-link').className = '';
-    if (scheduled && Date.now() < openTarget) { countdownTarget = openTarget; state('申込サイトへの移動待ち', entry.name, 'READY TO OPEN'); await waitToOpen(openTarget, entry.url, signal); }
+    if (scheduled && now() < openTarget) { countdownTarget = openTarget; state('申込サイトへの移動待ち', entry.name, 'READY TO OPEN'); await waitToOpen(openTarget, entry.url, signal); }
     signal.throwIfAborted(); state('申込サイトへ移動します', '公演日・席種はチケットぴあで選択してください。', 'OPENING'); location.assign(entry.url); return;
   }
   showCandidates(info, cfg);
@@ -362,13 +423,13 @@ async function execute(cfg, preview, signal, immediate = false) {
   }
   log(`選択: ${selected.date} / ${selected.seat}`);
   $('manual-link').href = selected.url; $('manual-link').className = '';
-  if (scheduled && Date.now() < openTarget) {
+  if (scheduled && now() < openTarget) {
     countdownTarget = openTarget;
     state('購入URLへの移動待ち', `${selected.date} / ${selected.seat}`, 'READY TO OPEN');
     await waitToOpen(openTarget, selected.url, signal);
   }
   signal.throwIfAborted();
-  if (scheduled) log(`移動予定との差: +${Date.now() - openTarget} ms`);
+  if (scheduled) log(`移動予定との差: +${now() - openTarget} ms`);
   else log('HTML取得と席の選択が完了しました。今すぐ移動します。');
   state('購入URLへ移動します', `${selected.date} / ${selected.seat}`, 'OPENING');
   location.assign(selected.url);
@@ -391,6 +452,11 @@ $('cancel').addEventListener('click', () => { job?.abort(); $('manual-link').cla
 $('settings-form').addEventListener('change', () => { try { saveSettings(readSettings()); } catch {} });
 $('settings-form').addEventListener('input', updateTimeSummaries);
 $('load-receptions').addEventListener('click', loadReceptions);
+$('sync-clock').addEventListener('click', async () => {
+  if (job) return;
+  const controller = new AbortController(); $('sync-clock').disabled = true;
+  try { await syncClock(controller.signal); } finally { $('sync-clock').disabled = false; }
+});
 $('receptionChoice').addEventListener('change', () => {
   const selected = receptionEntries.find(entry => entry.name === $('receptionChoice').value);
   if (!selected) { $('receptionName').value = ''; applyReception(null); return; }
@@ -446,7 +512,7 @@ $('fetch-today').addEventListener('click', () => { $('fetchDate').value = jst(Da
 $('fetch-at-14').addEventListener('click', () => {
   $('fetchHour').value = 14; $('fetchMinute').value = 0; $('fetchSecond').value = 0; $('fetchMs').value = 0; timeChanged();
 });
-$('fetch-one-minute').addEventListener('click', () => { restoreTime('fetch', jst(Math.ceil((Date.now() + 60000) / 1000) * 1000)); timeChanged(); });
+$('fetch-one-minute').addEventListener('click', () => { restoreTime('fetch', jst(Math.ceil((now() + 60000) / 1000) * 1000)); timeChanged(); });
 function shiftFetchTime(delta) {
   const value = fetchTimeFromInputs();
   const target = Date.parse(value);
@@ -481,9 +547,9 @@ document.addEventListener('visibilitychange', () => { if (job && document.hidden
 window.addEventListener('resize', () => syncTimeWheels(true));
 window.addEventListener('beforeunload', event => { if (job && $('badge').textContent !== 'OPENING') { event.preventDefault(); event.returnValue = ''; } });
 setInterval(() => {
-  $('clock').textContent = jst(Date.now()).slice(11, 23);
+  $('clock').textContent = jst(now()).slice(11, 23);
   if (countdownTarget === null) { $('countdown').textContent = $('mini-countdown').textContent = '--:--:--.---'; return; }
-  const ms = Math.max(0, countdownTarget - Date.now());
+  const ms = Math.max(0, countdownTarget - now());
   const hours = Math.floor(ms / 3600000), minutes = Math.floor(ms / 60000) % 60, seconds = Math.floor(ms / 1000) % 60;
   $('countdown').textContent = $('mini-countdown').textContent = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
 }, 100);
