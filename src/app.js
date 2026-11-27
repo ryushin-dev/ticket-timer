@@ -106,11 +106,34 @@ function scheduleTime(value, name) {
   if (jst(ms) !== value.replace(/(T\d{2}:\d{2}:\d{2})(?=\+)/, '$1.000')) throw new Error(`${name}の日付または時刻が実在しません。`);
   return ms;
 }
+// 裏に回したタブではsetTimeoutが間引かれ（Chromeは最大1分単位）、連続待ちは4ms単位に丸められる。
+// Workerのタイマーも併用し、先に来た方で進める。Workerが使えない環境（CSPなど）はsetTimeoutだけで動く。
+const workerTimer = (() => {
+  if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
+  try {
+    const source = URL.createObjectURL(new Blob(['onmessage=e=>setTimeout(()=>postMessage(e.data.id),e.data.ms)'], { type: 'text/javascript' }));
+    const timer = { ready: false, next: 0, callbacks: new Map(), worker: new Worker(source) };
+    timer.worker.onmessage = ({ data }) => {
+      if (data === 0) { timer.ready = true; return; }
+      const callback = timer.callbacks.get(data); timer.callbacks.delete(data); callback?.();
+    };
+    timer.worker.onerror = () => { timer.ready = false; };
+    timer.worker.postMessage({ id: 0, ms: 0 });
+    return timer;
+  } catch { return null; }
+})();
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
-    const abort = () => { clearTimeout(timer); reject(new DOMException('解除しました', 'AbortError')); };
     if (signal.aborted) { reject(new DOMException('解除しました', 'AbortError')); return; }
-    const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, ms);
+    let done = false, id = 0, timer;
+    const settle = aborted => {
+      if (done) return; done = true;
+      clearTimeout(timer); if (id) workerTimer.callbacks.delete(id); signal.removeEventListener('abort', abort);
+      if (aborted) reject(new DOMException('解除しました', 'AbortError')); else resolve();
+    };
+    const abort = () => settle(true);
+    timer = setTimeout(() => settle(false), ms);
+    if (workerTimer?.ready && ms > 0) { id = ++workerTimer.next; workerTimer.callbacks.set(id, () => settle(false)); workerTimer.worker.postMessage({ id, ms }); }
     signal.addEventListener('abort', abort, { once: true });
   });
 }
@@ -130,17 +153,25 @@ function warmConnections(origins = warmOrigins) {
     document.head.append(link);
   }
 }
+function retryError(message) { const error = new Error(message); error.code = 'RETRY'; return error; }
+// 未公開・混雑時の5xx/429・通信エラー・タイムアウトは、取得し直せば成功しうる。
+function retryable(error) { return error.code === 'UNPUBLISHED' || error.code === 'RETRY'; }
 async function fetchHtml(url, signal, label = '') {
   const started = performance.now();
-  log(`HTML取得開始${label}: ${url}`);
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal.addEventListener('abort', abort, { once: true });
   if (signal.aborted) controller.abort();
   const timeout = setTimeout(() => controller.abort(), 20000);
   try {
-    const response = await fetch(url, { mode: 'cors', credentials: 'omit', cache: 'no-store', signal: controller.signal });
-    if (!response.ok) throw new Error(`HTML取得に失敗: HTTP ${response.status}`);
+    // ログの描画より先にリクエストを出す。
+    const pending = fetch(url, { mode: 'cors', credentials: 'omit', cache: 'no-store', signal: controller.signal });
+    log(`HTML取得開始${label}: ${url}`);
+    const response = await pending;
+    if (!response.ok) {
+      const message = `HTML取得に失敗: HTTP ${response.status}`;
+      throw response.status >= 500 || response.status === 429 ? retryError(message) : new Error(message);
+    }
     if (new URL(response.url).origin !== 'https://mrsgreenapple.com') throw new Error('公式サイト外へ転送されました。');
     const html = await response.text();
     signal.throwIfAborted();
@@ -148,30 +179,51 @@ async function fetchHtml(url, signal, label = '') {
     return html;
   } catch (error) {
     signal.throwIfAborted();
-    if (error.name === 'AbortError') throw new Error('HTML取得が20秒でタイムアウトしました。');
-    if (error.name === 'TypeError') throw new Error('HTMLを取得できません。通信状態・CORS許可を確認してください。');
+    if (error.name === 'AbortError') throw retryError('HTML取得が20秒でタイムアウトしました。');
+    if (error.name === 'TypeError') throw retryError('HTMLを取得できません。通信状態・CORS許可を確認してください。');
     throw error;
   } finally { clearTimeout(timeout); signal.removeEventListener('abort', abort); }
 }
 // delaysの時間差で取得し、acceptが成功した最初の結果を返して残りは取り消す。
-// 全て失敗したら未公開(UNPUBLISHED)を優先して返し、呼び出し側の再取得判定に使う。
-function fetchFirst(url, signal, accept, delays = hedgeDelays) {
+// 未公開・混雑エラーが返ったら、時間差取得を出し終えた後にintervalごとに追加取得する（最大retries本）。
+// 混雑時は1本の応答に数秒かかるため前の取得の完了は待たないが、同時に待つのはmaxInFlight本までにする。
+// 全て失敗したら未公開(UNPUBLISHED)を優先して返す。
+function fetchFirst(url, signal, accept, { delays = hedgeDelays, retries = 0, interval = 1000, maxInFlight = 5 } = {}) {
   const group = new AbortController();
-  const stop = () => group.abort(signal.reason);
-  signal.addEventListener('abort', stop, { once: true });
-  if (signal.aborted) stop();
+  let stop;
   return new Promise((resolve, reject) => {
-    const errors = [];
-    delays.forEach((delay, i) => {
-      const label = delays.length > 1 ? `(${i + 1}/${delays.length})` : '';
-      sleep(delay, group.signal).then(() => fetchHtml(url, group.signal, label)).then(html => {
+    stop = () => { group.abort(signal.reason); reject(signal.reason); };
+    signal.addEventListener('abort', stop, { once: true });
+    if (signal.aborted) { stop(); return; }
+    const errors = [], total = delays.length + retries;
+    let launched = 0, settled = 0, hedgesLaunched = 0, retrying = false;
+    const exhausted = () => settled === launched && hedgesLaunched === delays.length && (launched >= total || !errors.some(retryable));
+    const launch = () => {
+      if (group.signal.aborted) return;
+      const label = total > 1 ? `(${++launched}/${total})` : (++launched, '');
+      fetchHtml(url, group.signal, label).then(html => {
         if (group.signal.aborted) return;
         const result = accept(html);
         group.abort(); resolve({ html, result });
       }).catch(error => {
-        errors.push(error);
-        if (errors.length === delays.length) reject(signal.aborted ? errors[0] : errors.find(item => item.code === 'UNPUBLISHED') || errors[0]);
+        settled++; errors.push(error);
+        if (group.signal.aborted) return;
+        if (retryable(error) && retries > 0 && !retrying) { retrying = true; retryLoop().catch(() => {}); }
+        if (exhausted()) { group.abort(); reject(errors.find(item => item.code === 'UNPUBLISHED') || errors[0]); }
       });
+    };
+    const retryLoop = async () => {
+      while (launched < total) {
+        await sleep(interval, group.signal);
+        if (hedgesLaunched < delays.length || launched - settled >= maxInFlight) continue;
+        const last = errors.at(-1);
+        log(`${last?.code === 'UNPUBLISHED' ? '未公開' : last?.message || '応答待ち'}。前の取得を待たずに再取得 (${launched - delays.length + 1}/${retries})`);
+        launch();
+      }
+    };
+    delays.forEach(delay => {
+      const go = () => { hedgesLaunched++; launch(); };
+      if (delay <= 0) go(); else sleep(delay, group.signal).then(go, () => {});
     });
   }).finally(() => { group.abort(); signal.removeEventListener('abort', stop); });
 }
@@ -245,26 +297,26 @@ async function loadReceptions() {
   finally { job = null; $('load-receptions').disabled = false; $('schedule').disabled = false; $('check').disabled = false; $('open-now').disabled = false; $('cancel').disabled = true; }
 }
 async function resolveReception(cfg, signal, preview = false) {
-  let entry, tourHtml;
-  for (let attempt = 1; attempt <= cfg.discoveryAttempts; attempt++) {
-    signal.throwIfAborted();
-    // 時間差取得は初回だけ。未公開時の再取得は1本ずつにしてサーバー負荷を抑える。
-    try { ({ html: tourHtml, result: entry } = await fetchFirst(cfg.tourUrl, signal, html => extractEntry(html, cfg), attempt > 1 ? [0] : hedgeDelays)); break; }
-    catch (error) {
-      if (error.code !== 'UNPUBLISHED' || attempt === cfg.discoveryAttempts) throw error;
-      log(`未公開。${cfg.discoveryIntervalMs} ms後に再取得 (${attempt}/${cfg.discoveryAttempts})`);
-      await sleep(cfg.discoveryIntervalMs, signal);
-    }
-  }
-  renderReceptions(tourHtml, cfg.tourUrl, cfg.receptionName);
+  // 時間差取得のあとの再取得は最大「最大取得回数−1」本。未公開・混雑エラーのときだけ行う。
+  const retry = { retries: cfg.discoveryAttempts - 1, interval: cfg.discoveryIntervalMs };
+  const { html: tourHtml, result: entry } = await fetchFirst(cfg.tourUrl, signal, html => extractEntry(html, cfg), retry);
+  // 受付一覧の再描画は移動に必要ないので、受付ページの取得を出してから行う。
+  const showList = () => { try { renderReceptions(tourHtml, cfg.tourUrl, cfg.receptionName); } catch (error) { log(`受付一覧を更新できません: ${error.message}`); } };
   log(`受付: ${entry.name}`); log(`申込リンク: ${entry.url}`);
-  if (entry.destination === 'pia') return { externalEntry: entry, links: [] };
+  if (entry.destination === 'pia') { showList(); return { externalEntry: entry, links: [] }; }
   // ツアーページの取得が長引くと待機中に開いた接続が閉じるため、遷移先への接続を開き直す。
   if (!preview) warmConnections(warmOrigins.slice(1));
-  const { result: info } = await fetchFirst(entry.url, signal, extractReception);
+  const pending = fetchFirst(entry.url, signal, extractReception, retry);
+  showList();
+  const { result: info } = await pending;
   signal.throwIfAborted();
   log(`受付ページ: ${info.reception}`);
   return info;
+}
+// 移動待ちが長いと遷移先への接続が閉じているので、移動の2秒前に開き直す（ぴあは初回の接続準備も兼ねる）。
+async function waitToOpen(target, href, signal) {
+  if (target - Date.now() > 2500) { await waitUntil(target - 2000, signal); warmConnections([[new URL(href).origin, '']]); }
+  await waitUntil(target, signal);
 }
 async function execute(cfg, preview, signal, immediate = false) {
   const scheduled = !preview && !immediate;
@@ -296,7 +348,7 @@ async function execute(cfg, preview, signal, immediate = false) {
     li.textContent = entry.name; link.href = entry.url; link.textContent = entry.url; link.className = 'url'; link.target = '_blank'; link.rel = 'noopener noreferrer'; li.append(link); $('candidates').append(li);
     if (preview) { state('受付リンクの確認が完了', 'チケットぴあの申込リンクを取得しました。移動は行いません。', 'CHECKED'); return; }
     $('manual-link').href = entry.url; $('manual-link').className = '';
-    if (scheduled && Date.now() < openTarget) { countdownTarget = openTarget; state('申込サイトへの移動待ち', entry.name, 'READY TO OPEN'); await waitUntil(openTarget, signal); }
+    if (scheduled && Date.now() < openTarget) { countdownTarget = openTarget; state('申込サイトへの移動待ち', entry.name, 'READY TO OPEN'); await waitToOpen(openTarget, entry.url, signal); }
     signal.throwIfAborted(); state('申込サイトへ移動します', '公演日・席種はチケットぴあで選択してください。', 'OPENING'); location.assign(entry.url); return;
   }
   showCandidates(info, cfg);
@@ -313,7 +365,7 @@ async function execute(cfg, preview, signal, immediate = false) {
   if (scheduled && Date.now() < openTarget) {
     countdownTarget = openTarget;
     state('購入URLへの移動待ち', `${selected.date} / ${selected.seat}`, 'READY TO OPEN');
-    await waitUntil(openTarget, signal);
+    await waitToOpen(openTarget, selected.url, signal);
   }
   signal.throwIfAborted();
   if (scheduled) log(`移動予定との差: +${Date.now() - openTarget} ms`);

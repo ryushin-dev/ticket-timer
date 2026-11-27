@@ -289,3 +289,40 @@ test('チケットぴあの予約移動も指定時刻まで待ち、席の自�
   assert.deepEqual(h.events.at(-1), ['open', pia, 200]);
   assert.match(h.elements.get('detail').textContent, /チケットぴあで選択/);
 });
+test('未公開の後は、遅い取得の完了を待たずに次の取得を出す', async () => {
+  // 1本目は未公開ですぐ返り、2本目は混雑で3秒かかる。再取得の3本目が公開済みを先に返す。
+  const { fetch, aborted } = delayedFetch((href, call) => href === cfg.tourUrl ? [call === 1 ? 10 : call === 2 ? 3000 : 10, block(call === 1 ? '' : '/feature/entry')] : [10, reception]);
+  const h = harness({ realTimers: true, fetch });
+  vm.runInContext('hedgeDelays = [0, 50]', h.context);
+  await h.run(false, true);
+  const opened = h.events.at(-1);
+  assert.equal(opened[1], url); assert.ok(opened[2] < 1000, `${opened[2]} ms`);
+  assert.deepEqual(aborted, [2], '遅い2本目は取り消す');
+});
+test('混雑時の503は再取得し、再取得の上限で止まる', async () => {
+  let calls = 0;
+  const fetch = async href => href === cfg.tourUrl && ++calls === 1 ? { ok: false, status: 503, url: href } : { ok: true, url: href, async text() { return href === cfg.tourUrl ? block('/feature/entry') : reception; } };
+  const h = harness({ realTimers: true, fetch });
+  vm.runInContext('hedgeDelays = [0]', h.context);
+  await h.run(false, true);
+  assert.equal(calls, 2); assert.equal(h.events.at(-1)[1], url);
+  const down = harness({ realTimers: true, fetch: async href => ({ ok: false, status: 503, url: href }) });
+  vm.runInContext('hedgeDelays = [0]', down.context);
+  await assert.rejects(down.run(false, true), /HTTP 503/);
+  assert.equal(down.events.filter(e => e[0] === 'fetch').length, 2, '最大取得回数2回で止まる');
+  assert.ok(!down.events.some(e => e[0] === 'open'));
+});
+test('404など再取得しても変わらないエラーは再取得しない', async () => {
+  const h = harness({ realTimers: true, fetch: async href => ({ ok: false, status: 404, url: href }) });
+  vm.runInContext('hedgeDelays = [0]', h.context);
+  await assert.rejects(h.run(false, true), /HTTP 404/);
+  assert.equal(h.events.filter(e => e[0] === 'fetch').length, 1);
+});
+test('移動待ちが長いときは、移動の直前に遷移先へ接続し直す', async () => {
+  const h = harness();
+  h.context.testConfig.openAt = new Date(Date.parse(h.context.testConfig.fetchAt) + 5000 + 9 * 3600000).toISOString().replace('Z', '+09:00');
+  await h.run();
+  const links = h.context.document.head.children.map(link => link.href);
+  assert.deepEqual(links, ['https://mrsgreenapple.com', 'https://tixplus.jp', 'https://tixplus.jp', 'https://tixplus.jp']);
+  assert.equal(h.events.at(-1)[1], url);
+});
