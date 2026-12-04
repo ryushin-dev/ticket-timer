@@ -28,6 +28,8 @@ test('公開物にアプリの平文・パスワードを含めない', async ()
     assert.ok(!html.includes(password)); assert.ok(!html.includes('ringojamtour_shadows'));
     assert.ok(!html.includes('function extractEntry')); assert.ok(!html.includes('receptionName'));
     const data = JSON.parse(html.match(/<script id="payload" type="application\/json">([\s\S]*?)<\/script>/)[1]);
+    assert.equal(data.compression, 'gzip');
+    assert.ok(Buffer.byteLength(html) < Buffer.byteLength(await assemble()), '圧縮して元より小さくする');
     assert.equal(await decrypt(data, password), await assemble());
     await readFile(path.join(directory, '.nojekyll'));
     const verified = await verifyPublic(directory);

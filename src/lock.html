@@ -1,6 +1,6 @@
 <!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>Ticket Timer · Unlock</title><style>
 *{box-sizing:border-box}body{margin:0;background:#f3f6ef;color:#142c26;font:15px/1.6 -apple-system,BlinkMacSystemFont,sans-serif;min-height:100vh;display:grid;place-items:center;padding:20px}.card{width:100%;max-width:410px;background:white;border:1px solid #d5e0d8;border-radius:20px;padding:34px;box-shadow:0 8px 36px #143c2608}.eyebrow{font-size:11px;letter-spacing:.18em;color:#1b6545;font-weight:700}h1{font-size:31px;letter-spacing:-.04em;margin:8px 0}p{color:#62736c;font-size:13px;margin:0 0 25px}label{display:block;font-size:12px;font-weight:600;margin-bottom:7px}input{width:100%;border:1px solid #c7d5cb;border-radius:9px;padding:12px;font:inherit}input:focus{outline:2px solid #448362;outline-offset:2px}button{margin-top:16px;width:100%;background:#1b6545;color:white;border:0;border-radius:9px;padding:12px;font:600 15px sans-serif;cursor:pointer}button:disabled{opacity:.55}.error{font-size:12px;color:#a7382e;margin-top:14px;min-height:20px}.note{font-size:11px;color:#62736c;margin-top:15px}label.remember{display:flex;gap:8px;align-items:center;font-weight:400;margin:14px 0 0}label.remember input{width:auto;margin:0}
-</style></head><body><main class="card"><div class="eyebrow">TICKET DISCOVERY / WEB</div><h1>Ticket Timer</h1><p>パスワードを入力して、設定画面を開きます。</p><form id="unlock"><label for="password">パスワード</label><input id="password" type="password" autocomplete="current-password" required autofocus><label class="remember"><input id="remember" type="checkbox" checked> この端末で12時間ログインしたままにする</label><button id="unlock-button">設定画面を開く</button><div class="error" id="error" role="alert"></div></form><div class="note">パスワードはこのブラウザ内で復号に使い、送信・保存しません。ログインしたままにする場合も、保存するのは取り出せない形の復号鍵だけで、この端末のこのブラウザ内に残ります（12時間で失効、画面の「ロック」ですぐ消去）。</div><div class="note" id="keep-status" hidden></div></main>
+</style></head><body><main class="card"><div class="eyebrow">TICKET DISCOVERY / WEB</div><h1>Ticket Timer</h1><p>パスワードを入力して、設定画面を開きます。</p><form id="unlock"><label for="password">パスワード</label><input id="password" type="password" autocomplete="current-password" required autofocus><label class="remember"><input id="remember" type="checkbox" checked> この端末で12時間ログインしたままにする</label><button id="unlock-button">設定画面を開く</button><div class="error" id="error" role="alert"></div></form><script>document.getElementById('unlock-button').disabled=true;document.getElementById('unlock-button').textContent='読み込み中…';</script><div class="note">パスワードはこのブラウザ内で復号に使い、送信・保存しません。ログインしたままにする場合も、保存するのは取り出せない形の復号鍵だけで、この端末のこのブラウザ内に残ります（12時間で失効、画面の「ロック」ですぐ消去）。</div><div class="note" id="keep-status" hidden></div></main>
 <script id="payload" type="application/json">/* ENCRYPTED_PAYLOAD */</script><script>
 (() => {
   // ログイン維持: 復号鍵を取り出せない(non-extractable)CryptoKeyのままIndexedDBに有効期限つきで保存する。
@@ -26,7 +26,9 @@
   const forgetKey = () => withStore('readwrite', store => store.delete(ID)).catch(() => {});
   async function decryptHtml(key) {
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(payload.iv), additionalData: new TextEncoder().encode('ticket-pages-v1') }, key, bytes(payload.ciphertext));
-    return new TextDecoder().decode(plain);
+    if (payload.compression !== 'gzip') return new TextDecoder().decode(plain);
+    if (typeof DecompressionStream === 'undefined') throw new Error('このブラウザは古いため開けません（iOS 16.4以降・最新のChromeなどで開いてください）');
+    return new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
   }
   function render(html) { document.open(); document.write(html); document.close(); }
   // ログイン維持がうまく働かないときの理由を、次に開いたときの画面に出す（秘密情報は含めない）。
@@ -72,12 +74,13 @@
       else {
         try { await saveKey(key); setStatus('saved'); } catch (e) { setStatus(`前回、鍵を保存できませんでした（${describe(e)}）`); }
       }
-    } catch {
-      error.textContent = '解除できませんでした。パスワードを確認してください。';
+    } catch (e) {
+      error.textContent = /古いため/.test(e?.message) ? e.message : '解除できませんでした。パスワードを確認してください。';
       busy(false); return;
     }
     render(html);
   });
+  busy(false);
   resume();
 })();
 </script></body></html>

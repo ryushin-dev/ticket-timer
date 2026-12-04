@@ -14,7 +14,7 @@ export async function verifyPublic(directory = path.join(root, 'dist')) {
     throw new Error('公開用HTMLが暗号化されていません。パスワード付きでビルドしてください');
   }
   const payload = JSON.parse(match[1]);
-  if (payload.version !== 1 || payload.iterations !== 600000 ||
+  if (payload.version !== 2 || payload.compression !== 'gzip' || payload.iterations !== 600000 ||
       Buffer.from(payload.salt || '', 'base64').length !== 16 ||
       Buffer.from(payload.iv || '', 'base64').length !== 12 ||
       Buffer.from(payload.ciphertext || '', 'base64').length < 17) throw new Error('暗号化形式が正しくありません');
