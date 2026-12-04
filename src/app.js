@@ -397,6 +397,22 @@ $('cancel').addEventListener('click', () => { job?.abort(); $('manual-link').cla
 $('settings-form').addEventListener('change', () => { try { saveSettings(readSettings()); } catch {} });
 $('settings-form').addEventListener('input', updateTimeSummaries);
 $('load-receptions').addEventListener('click', loadReceptions);
+// ログイン維持で保存した復号鍵（src/lock.html）を消して、パスワード入力画面に戻る。
+$('lock-app').addEventListener('click', () => {
+  if (job && !confirm('実行中の予約を止めてロックしますか？')) return;
+  job?.abort();
+  const reload = () => location.reload();
+  try {
+    const open = indexedDB.open('ticket-timer-unlock', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('keys');
+    open.onerror = reload;
+    open.onsuccess = () => {
+      const db = open.result, tx = db.transaction('keys', 'readwrite');
+      tx.objectStore('keys').delete('current');
+      tx.oncomplete = tx.onerror = tx.onabort = () => { db.close(); reload(); };
+    };
+  } catch { reload(); }
+});
 $('receptionChoice').addEventListener('change', () => {
   const selected = receptionEntries.find(entry => entry.name === $('receptionChoice').value);
   if (!selected) { $('receptionName').value = ''; applyReception(null); return; }
