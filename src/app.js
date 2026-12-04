@@ -11,10 +11,8 @@ let preferredSeat = '';
 let hedgeDelays = [0, 50, 100, 150, 200, 250, 300, 450, 700];
 let hedgeLead = 100; // 予約時は取得日時のこの時間前に1本目を出す
 const warmOrigins = [['https://mrsgreenapple.com', 'anonymous'], ['https://tixplus.jp', '']];
-// 端末の時計のずれ（正しい時刻 − 端末の時刻, ms）。予約の待ち合わせ・表示・ログはこれで補正した時刻を使う。
-let clockOffset = 0;
-const timeSource = 'https://www.cloudflare.com/cdn-cgi/trace';
-function now() { return Date.now() + clockOffset; }
+// 予約の待ち合わせ・表示・ログは端末の時計を使う。
+function now() { return Date.now(); }
 function jst(ms) { return new Date(ms + 9 * 3600000).toISOString().replace('Z', '+09:00'); }
 function log(message) {
   const box = $('log');
@@ -150,56 +148,6 @@ async function waitUntil(target, signal) {
     await sleep(Math.min(remaining, remaining > 1000 ? 1000 : remaining > 50 ? 10 : 1), signal);
   }
   signal.throwIfAborted();
-}
-// Cloudflareの時刻（東京から往復10ms前後、秒単位）を1回取得し、ずれの取りうる範囲を返す。
-async function sampleClock(signal) {
-  const sent = Date.now();
-  const response = await fetch(timeSource, { mode: 'cors', credentials: 'omit', cache: 'no-store', signal });
-  const body = await response.text();
-  const received = Date.now();
-  const ts = Number(body.match(/^ts=(\d+(?:\.\d+)?)$/m)?.[1]);
-  if (!response.ok || !Number.isFinite(ts)) throw new Error('時刻を読み取れません');
-  // 正しい時刻はserver〜server+stepの間にあり、その瞬間の端末時刻はsent〜receivedの間にある。
-  const server = ts * 1000, step = Number.isInteger(ts) ? 1000 : 1;
-  return { low: server - received, high: server + step - sent, rtt: received - sent };
-}
-// 秒単位の時刻でも、秒の切り替わりの瞬間を狙って測り直すと、ずれの範囲が毎回ほぼ半分に絞れる。
-async function measureClock(signal, { samples = 12, timeout = 15000 } = {}) {
-  let low = -Infinity, high = Infinity, rtt = 20;
-  const deadline = Date.now() + timeout;
-  for (let i = 0; i < samples && Date.now() < deadline && !(high - low <= 30); i++) {
-    if (Number.isFinite(high - low)) {
-      const mid = (low + high) / 2;
-      const boundary = Math.ceil((Date.now() + mid + rtt + 30) / 1000) * 1000 - mid; // 次の秒の切り替わり（端末時刻）
-      await sleep(Math.max(0, boundary - rtt / 2 - Date.now()), signal);
-    }
-    let sample;
-    try { sample = await sampleClock(signal); } catch (error) { signal.throwIfAborted(); continue; }
-    if (sample.rtt > 500) continue; // 往復が遅すぎる回は精度が出ないので使わない
-    rtt = sample.rtt;
-    const nextLow = Math.max(low, sample.low), nextHigh = Math.min(high, sample.high);
-    // 測り方のぶれで範囲が矛盾したら、その回の結果から測り直す。
-    if (nextLow > nextHigh) { low = sample.low; high = sample.high; } else { low = nextLow; high = nextHigh; }
-  }
-  if (!Number.isFinite(high - low) || high - low > 200) throw new Error('時刻を十分な精度で測れませんでした（通信状態を確認してください）');
-  return { offset: Math.round((low + high) / 2), error: Math.ceil((high - low) / 2) };
-}
-function showClockOffset() {
-  $('clock-note').textContent = clockOffset ? `JST · 補正 ${clockOffset > 0 ? '+' : ''}${clockOffset} ms` : 'JST · 端末の時計';
-}
-async function syncClock(signal) {
-  $('clock-status').textContent = '時計のずれを測っています…';
-  try {
-    const { offset, error } = await measureClock(signal);
-    if (Math.abs(offset) > 300000) throw new Error(`端末の時計が${Math.round(offset / 1000)}秒ずれています。端末の日時設定を直してください`);
-    clockOffset = offset; showClockOffset();
-    const text = `端末の時計は${offset >= 0 ? `${offset} ms遅れ` : `${-offset} ms進み`}（誤差±${error} ms）。補正して待ちます。`;
-    $('clock-status').textContent = text; return text;
-  } catch (error) {
-    signal.throwIfAborted();
-    const text = `時計のずれを測れませんでした: ${error.message}。${clockOffset ? `前回の補正（${clockOffset} ms）` : '端末の時計'}で待ちます。`;
-    $('clock-status').textContent = text; return text;
-  }
 }
 // 待機中に接続(TLS)を開いておく。使われない接続は10秒ほどで閉じられるので直前に呼ぶ。
 // 公式サイトはcredentials: 'omit'のfetch用にanonymous、tixplusは通常の画面遷移用。
@@ -388,9 +336,6 @@ async function execute(cfg, preview, signal, immediate = false) {
   if (scheduled) {
     countdownTarget = fetchTarget;
     state('HTML取得まで待機中', `取得: ${cfg.fetchAt}`, 'WAITING');
-    // 測定は最大15秒かかるので、取得まで余裕があるときだけ測る。
-    if (fetchTarget - now() > 25000) log(await syncClock(signal));
-    else log(`取得まで25秒未満のため時計のずれは測りません（${clockOffset ? `補正 ${clockOffset} ms` : '端末の時計'}で待ちます）`);
     const firstFetch = fetchTarget - hedgeLead;
     await waitUntil(firstFetch - 3000, signal);
     warmConnections();
@@ -452,11 +397,6 @@ $('cancel').addEventListener('click', () => { job?.abort(); $('manual-link').cla
 $('settings-form').addEventListener('change', () => { try { saveSettings(readSettings()); } catch {} });
 $('settings-form').addEventListener('input', updateTimeSummaries);
 $('load-receptions').addEventListener('click', loadReceptions);
-$('sync-clock').addEventListener('click', async () => {
-  if (job) return;
-  const controller = new AbortController(); $('sync-clock').disabled = true;
-  try { await syncClock(controller.signal); } finally { $('sync-clock').disabled = false; }
-});
 $('receptionChoice').addEventListener('change', () => {
   const selected = receptionEntries.find(entry => entry.name === $('receptionChoice').value);
   if (!selected) { $('receptionName').value = ''; applyReception(null); return; }

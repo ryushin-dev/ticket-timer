@@ -326,27 +326,11 @@ test('移動待ちが長いときは、移動の直前に遷移先へ接続し�
   assert.deepEqual(links, ['https://mrsgreenapple.com', 'https://tixplus.jp', 'https://tixplus.jp', 'https://tixplus.jp']);
   assert.equal(h.events.at(-1)[1], url);
 });
-test('時計のずれは秒単位の時刻から秒の切り替わりを狙って絞り込む', async () => {
-  // 正しい時刻 = 端末 + 237ms。Cloudflareは秒単位で返し、往復は10ms。
-  const truth = 237;
-  const fetch = async () => { const at = Date.now() + 5; await new Promise(r => setTimeout(r, 10)); return { ok: true, async text() { return `fl=1\nts=${Math.floor((at + truth) / 1000)}.000\ncolo=NRT\n`; } }; };
-  const h = harness({ realTimers: true, fetch });
-  const result = await vm.runInContext('measureClock(new AbortController().signal)', h.context);
-  assert.ok(Math.abs(result.offset - truth) <= 30, JSON.stringify(result));
-  assert.ok(result.error <= 30);
-});
-test('時計を測れなければ補正せず、端末の時計で待つ', async () => {
-  const h = harness({ realTimers: true, fetch: async () => { throw new TypeError('Failed to fetch'); } });
-  const text = await vm.runInContext('syncClock(new AbortController().signal)', h.context);
-  assert.match(text, /測れませんでした/);
-  assert.equal(vm.runInContext('clockOffset', h.context), 0);
-});
-test('補正したずれで取得時刻を待つ', async () => {
+test('端末の時計で取得時刻を待つ', async () => {
   const { fetch } = delayedFetch(href => [5, href === cfg.tourUrl ? block('/feature/entry') : reception]);
   const h = harness({ realTimers: true, fetch });
-  vm.runInContext('clockOffset = 300; hedgeLead = 0; hedgeDelays = [0]', h.context);
-  // 正しい時刻で+400msの予定 = 端末時刻では+100msで取得する
-  h.context.testConfig.fetchAt = new Date(Date.now() + 300 + 400 + 9 * 3600000).toISOString().replace('Z', '+09:00');
+  vm.runInContext('hedgeLead = 0; hedgeDelays = [0]', h.context);
+  h.context.testConfig.fetchAt = new Date(Date.now() + 400 + 9 * 3600000).toISOString().replace('Z', '+09:00');
   h.context.testConfig.openAt = h.context.testConfig.fetchAt;
   await h.run();
   const first = h.events.find(e => e[0] === 'fetch');
