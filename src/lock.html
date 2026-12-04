@@ -10,11 +10,16 @@
   const bytes = value => Uint8Array.from(atob(value), char => char.charCodeAt(0));
   const button = document.getElementById('unlock-button'), field = document.getElementById('password'), error = document.getElementById('error');
   const request = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
-  async function withStore(mode, action) {
-    const open = indexedDB.open(DB, 1);
-    open.onupgradeneeded = () => open.result.createObjectStore(STORE);
-    const db = await request(open);
-    try { return await request(action(db.transaction(STORE, mode).objectStore(STORE))); } finally { db.close(); }
+  // iOS Safariなどでは indexedDB.open が応答しないまま止まることがある。
+  // 保存・読み込みは1.5秒で諦め、ログイン維持なしで開くことを優先する。
+  function withStore(mode, action) {
+    const work = (async () => {
+      const open = indexedDB.open(DB, 1);
+      open.onupgradeneeded = () => open.result.createObjectStore(STORE);
+      const db = await request(open);
+      try { return await request(action(db.transaction(STORE, mode).objectStore(STORE))); } finally { db.close(); }
+    })();
+    return Promise.race([work, new Promise((_, reject) => setTimeout(() => reject(new Error('IndexedDB timeout')), 1500))]);
   }
   const loadKey = () => withStore('readonly', store => store.get(ID));
   const saveKey = key => withStore('readwrite', store => store.put({ salt: payload.salt, key, expires: Date.now() + KEEP_MS }, ID));

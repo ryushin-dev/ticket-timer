@@ -401,7 +401,9 @@ $('load-receptions').addEventListener('click', loadReceptions);
 $('lock-app').addEventListener('click', () => {
   if (job && !confirm('実行中の予約を止めてロックしますか？')) return;
   job?.abort();
-  const reload = () => location.reload();
+  let reloaded = false;
+  const reload = () => { if (!reloaded) { reloaded = true; location.reload(); } };
+  setTimeout(reload, 1500); // IndexedDBが応答しなくても画面は戻す
   try {
     const open = indexedDB.open('ticket-timer-unlock', 1);
     open.onupgradeneeded = () => open.result.createObjectStore('keys');
