@@ -1,6 +1,6 @@
 <!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>Ticket Timer · Unlock</title><style>
 *{box-sizing:border-box}body{margin:0;background:#f3f6ef;color:#142c26;font:15px/1.6 -apple-system,BlinkMacSystemFont,sans-serif;min-height:100vh;display:grid;place-items:center;padding:20px}.card{width:100%;max-width:410px;background:white;border:1px solid #d5e0d8;border-radius:20px;padding:34px;box-shadow:0 8px 36px #143c2608}.eyebrow{font-size:11px;letter-spacing:.18em;color:#1b6545;font-weight:700}h1{font-size:31px;letter-spacing:-.04em;margin:8px 0}p{color:#62736c;font-size:13px;margin:0 0 25px}label{display:block;font-size:12px;font-weight:600;margin-bottom:7px}input{width:100%;border:1px solid #c7d5cb;border-radius:9px;padding:12px;font:inherit}input:focus{outline:2px solid #448362;outline-offset:2px}button{margin-top:16px;width:100%;background:#1b6545;color:white;border:0;border-radius:9px;padding:12px;font:600 15px sans-serif;cursor:pointer}button:disabled{opacity:.55}.error{font-size:12px;color:#a7382e;margin-top:14px;min-height:20px}.note{font-size:11px;color:#62736c;margin-top:15px}label.remember{display:flex;gap:8px;align-items:center;font-weight:400;margin:14px 0 0}label.remember input{width:auto;margin:0}
-</style></head><body><main class="card"><div class="eyebrow">TICKET DISCOVERY / WEB</div><h1>Ticket Timer</h1><p>パスワードを入力して、設定画面を開きます。</p><form id="unlock"><label for="password">パスワード</label><input id="password" type="password" autocomplete="current-password" required autofocus><label class="remember"><input id="remember" type="checkbox" checked> この端末で12時間ログインしたままにする</label><button id="unlock-button">設定画面を開く</button><div class="error" id="error" role="alert"></div></form><div class="note">パスワードはこのブラウザ内で復号に使い、送信・保存しません。ログインしたままにする場合も、保存するのは取り出せない形の復号鍵だけで、この端末のこのブラウザ内に残ります（12時間で失効、画面の「ロック」ですぐ消去）。</div></main>
+</style></head><body><main class="card"><div class="eyebrow">TICKET DISCOVERY / WEB</div><h1>Ticket Timer</h1><p>パスワードを入力して、設定画面を開きます。</p><form id="unlock"><label for="password">パスワード</label><input id="password" type="password" autocomplete="current-password" required autofocus><label class="remember"><input id="remember" type="checkbox" checked> この端末で12時間ログインしたままにする</label><button id="unlock-button">設定画面を開く</button><div class="error" id="error" role="alert"></div></form><div class="note">パスワードはこのブラウザ内で復号に使い、送信・保存しません。ログインしたままにする場合も、保存するのは取り出せない形の復号鍵だけで、この端末のこのブラウザ内に残ります（12時間で失効、画面の「ロック」ですぐ消去）。</div><div class="note" id="keep-status" hidden></div></main>
 <script id="payload" type="application/json">/* ENCRYPTED_PAYLOAD */</script><script>
 (() => {
   // ログイン維持: 復号鍵を取り出せない(non-extractable)CryptoKeyのままIndexedDBに有効期限つきで保存する。
@@ -29,16 +29,31 @@
     return new TextDecoder().decode(plain);
   }
   function render(html) { document.open(); document.write(html); document.close(); }
+  // ログイン維持がうまく働かないときの理由を、次に開いたときの画面に出す（秘密情報は含めない）。
+  const STATUS = 'ticket-timer-unlock-status';
+  const describe = e => `${e?.name || 'Error'}: ${e?.message || e}`;
+  function setStatus(text) { try { text ? localStorage.setItem(STATUS, text) : localStorage.removeItem(STATUS); } catch {} }
+  function showStatus(text) { const el = document.getElementById('keep-status'); el.textContent = `ログイン維持: ${text}`; el.hidden = false; }
   function busy(on) { button.disabled = on; button.textContent = on ? '解除中…' : '設定画面を開く'; }
   async function resume() {
-    if (!window.crypto?.subtle || !window.indexedDB) return;
+    let previous = null; try { previous = localStorage.getItem(STATUS); } catch {}
+    if (!window.crypto?.subtle) return;
+    if (!window.indexedDB) { if (previous) showStatus('このブラウザではIndexedDBが使えません'); return; }
     let saved;
-    try { saved = await loadKey(); } catch { return; }
-    if (!saved) return;
-    if (saved.salt !== payload.salt || !(Date.now() < saved.expires) || !(saved.key instanceof CryptoKey)) { await forgetKey(); return; }
+    try { saved = await loadKey(); } catch (e) { if (previous) showStatus(`読み込みに失敗（${describe(e)}）`); return; }
+    if (!saved) {
+      if (previous === 'saved') showStatus('保存した鍵が見つかりません（ブラウザが保存データを消した可能性があります）');
+      else if (previous && previous !== 'locked') showStatus(previous);
+      return;
+    }
+    let reason = '';
+    if (saved.salt !== payload.salt) reason = 'ページが更新されたため再入力が必要です';
+    else if (!(Date.now() < saved.expires)) reason = '12時間の期限が切れました';
+    else if (!(saved.key instanceof CryptoKey)) reason = `保存した鍵の形式が不正です（${Object.prototype.toString.call(saved.key)}）`;
+    if (reason) { await forgetKey(); showStatus(reason); setStatus(''); return; }
     busy(true);
     let html;
-    try { html = await decryptHtml(saved.key); } catch { await forgetKey(); busy(false); return; }
+    try { html = await decryptHtml(saved.key); } catch (e) { await forgetKey(); busy(false); showStatus(`保存した鍵で復号できません（${describe(e)}）`); setStatus(''); return; }
     render(html);
   }
   document.getElementById('unlock').addEventListener('submit', async event => {
@@ -52,7 +67,11 @@
       const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: bytes(payload.salt), iterations: payload.iterations }, material, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
       html = await decryptHtml(key);
       // 復号に成功した鍵だけを保存する。保存に失敗しても（プライベートブラウズ等）開くことは続ける。
-      if (document.getElementById('remember').checked && window.indexedDB) { try { await saveKey(key); } catch {} } else await forgetKey();
+      if (!document.getElementById('remember').checked) { await forgetKey(); setStatus(''); }
+      else if (!window.indexedDB) setStatus('このブラウザではIndexedDBが使えません');
+      else {
+        try { await saveKey(key); setStatus('saved'); } catch (e) { setStatus(`前回、鍵を保存できませんでした（${describe(e)}）`); }
+      }
     } catch {
       error.textContent = '解除できませんでした。パスワードを確認してください。';
       busy(false); return;
